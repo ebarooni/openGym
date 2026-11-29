@@ -1,34 +1,58 @@
-# Builds openGym's api and web images from this fork and publishes them under
-# ghcr.io/ebarooni/. The server at gym.barooni.dev runs only these images,
-# pinned by digest. The file is new and exists only in this fork, so syncing
-# the fork with upstream never conflicts with it.
+# Publishes openGym's api and web images under ghcr.io/ebarooni/ for the
+# server at gym.barooni.dev, which runs only these images, pinned by digest.
+# The file is new and exists only in this fork, so syncing the fork with
+# upstream never conflicts with it.
 #
-# Why build instead of copying the upstream image: the upstream images are
-# not signed and carry no GitHub attestation, so a copy could only repeat
-# "whatever ghcr.io/duartesantos8 served that day". A build from a commit of
-# this fork ties each image to source that can be read, and the attestation
-# below proves that this workflow built it from that commit.
+# Two modes:
+#
+#   copy  (default)  Copies the image upstream published for a release, as
+#                    it is: same manifest, same digest, every platform. It
+#                    checks that the release exists, that the image says it
+#                    was built from the commit of that release tag, and,
+#                    when you give one, that the digest is the one you
+#                    expect. Fast, and nothing is rebuilt.
+#   build            Builds both images from a tag or commit of this fork,
+#                    with a signed build attestation from this repository.
+#                    For when you want an image tied to source you have
+#                    read, a fix upstream has not released, or fresh Alpine
+#                    and Node patches between releases.
+#
+# Tags: copy pushes X.Y.Z (the upstream digest). build pushes X.Y.Z-fork and
+# sha-<commit>, so the two never overwrite each other.
 #
 # How to use it (details in the webfolio repo, docs/setup-gym.md):
-#   1. Read the upstream release notes and diff, then sync the fork.
-#   2. Actions > "Self-host images" > Run workflow, with the release tag
-#      (for example v1.4.5) or a full commit SHA of this fork.
-#   3. Copy the pinned image lines from the run summary into
-#      deploy/opengym/compose.yaml in webfolio.
+#   Actions > "Self-host images" > Run workflow, then copy the pinned image
+#   lines from the run summary into deploy/opengym/compose.yaml in webfolio.
 #
 # Manual only, on purpose: an update reaches the server only after a person
-# has looked at it. There is no schedule and no push trigger.
+# has chosen it. There is no schedule and no push trigger.
 name: Self-host images
 
 on:
   workflow_dispatch:
     inputs:
       ref:
-        description: Release tag (v1.4.5) or full commit SHA to build
+        description: Release tag (v1.4.5). For build, a full commit SHA of this fork also works.
         required: true
         type: string
+      mode:
+        description: copy = upstream image as it is, build = from this fork's source
+        required: true
+        default: copy
+        type: choice
+        options:
+          - copy
+          - build
+      api_digest:
+        description: "copy: expected upstream digest of opengym-api (sha256:...), optional"
+        required: false
+        type: string
+      web_digest:
+        description: "copy: expected upstream digest of opengym-web (sha256:...), optional"
+        required: false
+        type: string
       platforms:
-        description: Platforms to build (the server's CPU)
+        description: "build: platforms to build (copy always keeps all of upstream's)"
         required: true
         default: linux/amd64
         type: choice
@@ -37,17 +61,142 @@ on:
           - linux/arm64
           - linux/amd64,linux/arm64
 
-# Nothing by default. The job asks for exactly what it uses.
+# Nothing by default. Each job asks for exactly what it uses.
 permissions: {}
 
 concurrency:
   group: selfhost-images
   cancel-in-progress: false
 
+env:
+  UPSTREAM_REPO: DuarteSantos8/openGym
+  UPSTREAM_REGISTRY: ghcr.io/duartesantos8
+  REGISTRY: ghcr.io/ebarooni
+
 jobs:
+  copy:
+    # Never runs in a copy of this fork.
+    if: github.repository_owner == 'ebarooni' && inputs.mode == 'copy'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      packages: write # push to ghcr.io/ebarooni
+    strategy:
+      fail-fast: true
+      matrix:
+        image: [api, web]
+    steps:
+      - name: Check the inputs
+        env:
+          REF: ${{ inputs.ref }}
+          API_DIGEST: ${{ inputs.api_digest }}
+          WEB_DIGEST: ${{ inputs.web_digest }}
+          IMAGE_NAME: ${{ matrix.image }}
+        run: |
+          # An empty api digest must not fall back to the web one, so pick in shell.
+          if [[ "$IMAGE_NAME" == api ]]; then EXPECTED="$API_DIGEST"; else EXPECTED="$WEB_DIGEST"; fi
+          if [[ ! "$REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::copy needs a release tag like v1.4.5, got '$REF'"
+            exit 1
+          fi
+          if [[ -n "$EXPECTED" && ! "$EXPECTED" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::the expected digest must look like sha256:<64 hex>, got '$EXPECTED'"
+            exit 1
+          fi
+
+      - name: Check the upstream release
+        id: release
+        env:
+          REF: ${{ inputs.ref }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Upstream publishes X.Y.Z images only from a published release.
+          # A tag without a release, or a draft, has no image to trust.
+          gh api "repos/$UPSTREAM_REPO/releases/tags/$REF" --jq '.draft == false' | grep -qx true \
+            || { echo "::error::$UPSTREAM_REPO has no published release $REF"; exit 1; }
+          commit="$(git ls-remote "https://github.com/$UPSTREAM_REPO" "refs/tags/$REF^{}" | cut -f1)"
+          [[ -n "$commit" ]] || commit="$(git ls-remote "https://github.com/$UPSTREAM_REPO" "refs/tags/$REF" | cut -f1)"
+          [[ -n "$commit" ]] || { echo "::error::tag $REF not found upstream"; exit 1; }
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "version=${REF#v}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Resolve the upstream image
+        id: src
+        env:
+          IMAGE: ${{ env.UPSTREAM_REGISTRY }}/opengym-${{ matrix.image }}:${{ steps.release.outputs.version }}
+          COMMIT: ${{ steps.release.outputs.commit }}
+          REF: ${{ inputs.ref }}
+          API_DIGEST: ${{ inputs.api_digest }}
+          WEB_DIGEST: ${{ inputs.web_digest }}
+          IMAGE_NAME: ${{ matrix.image }}
+        run: |
+          if [[ "$IMAGE_NAME" == api ]]; then EXPECTED="$API_DIGEST"; else EXPECTED="$WEB_DIGEST"; fi
+          # The digest is the sha256 of the manifest bytes, read once, so
+          # the tag cannot move between this check and the copy below.
+          digest="sha256:$(docker buildx imagetools inspect --raw "$IMAGE" | sha256sum | cut -d' ' -f1)"
+          echo "$IMAGE is $digest"
+          if [[ -n "$EXPECTED" && "$EXPECTED" != "$digest" ]]; then
+            echo "::error::$IMAGE is $digest, not the expected $EXPECTED"
+            exit 1
+          fi
+          # Every platform image must say it was built from the release
+          # commit. A label is the builder's claim, not a proof, but a
+          # mismatch means the image does not belong to this release.
+          revisions="$(docker buildx imagetools inspect "${IMAGE%:*}@$digest" --format '{{json .Image}}' \
+            | jq -r '[.. | objects | select(has("Labels")) | .Labels["org.opencontainers.image.revision"] // "none"] | unique | .[]')"
+          echo "revision labels: $revisions"
+          if [[ "$revisions" != "$COMMIT" ]]; then
+            echo "::error::$IMAGE says it was built from '$revisions', but $REF is $COMMIT upstream. Use mode build instead."
+            exit 1
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Copy by digest
+        id: copy
+        env:
+          SRC: ${{ env.UPSTREAM_REGISTRY }}/opengym-${{ matrix.image }}@${{ steps.src.outputs.digest }}
+          DST: ${{ env.REGISTRY }}/opengym-${{ matrix.image }}
+          VERSION: ${{ steps.release.outputs.version }}
+          DIGEST: ${{ steps.src.outputs.digest }}
+        run: |
+          # One source and no changes: the index and every platform image
+          # and attestation are copied unchanged, so the digest stays the same.
+          docker buildx imagetools create --tag "$DST:$VERSION" "$SRC"
+          copied="sha256:$(docker buildx imagetools inspect --raw "$DST:$VERSION" | sha256sum | cut -d' ' -f1)"
+          if [[ "$copied" != "$DIGEST" ]]; then
+            echo "::error::the copy is $copied, the source $DIGEST"
+            exit 1
+          fi
+
+      - name: Summary
+        env:
+          IMAGE: ${{ env.REGISTRY }}/opengym-${{ matrix.image }}
+          VERSION: ${{ steps.release.outputs.version }}
+          DIGEST: ${{ steps.src.outputs.digest }}
+          COMMIT: ${{ steps.release.outputs.commit }}
+        run: |
+          {
+            echo "### opengym-${{ matrix.image }} (copied)"
+            echo
+            echo "Same digest as \`$UPSTREAM_REGISTRY/opengym-${{ matrix.image }}:$VERSION\`, labelled with upstream commit \`$COMMIT\`."
+            echo "Line for deploy/opengym/compose.yaml in webfolio:"
+            echo
+            echo '```yaml'
+            echo "image: $IMAGE:$VERSION@$DIGEST"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
   build:
     # Never runs in a copy of this fork.
-    if: github.repository_owner == 'ebarooni'
+    if: github.repository_owner == 'ebarooni' && inputs.mode == 'build'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -95,10 +244,11 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           if [[ "$REF" == v* ]]; then
             echo "version=${REF#v}" >> "$GITHUB_OUTPUT"
+            echo "tag=${REF#v}-fork" >> "$GITHUB_OUTPUT"
             # Upstream has moved a tag before (v1.4.4). Warn when the tag here
             # and the tag upstream point to different commits.
-            upstream="$(git ls-remote https://github.com/DuarteSantos8/openGym "refs/tags/$REF^{}" | cut -f1)"
-            [[ -n "$upstream" ]] || upstream="$(git ls-remote https://github.com/DuarteSantos8/openGym "refs/tags/$REF" | cut -f1)"
+            upstream="$(git ls-remote "https://github.com/$UPSTREAM_REPO" "refs/tags/$REF^{}" | cut -f1)"
+            [[ -n "$upstream" ]] || upstream="$(git ls-remote "https://github.com/$UPSTREAM_REPO" "refs/tags/$REF" | cut -f1)"
             if [[ -z "$upstream" ]]; then
               echo "::warning::$REF does not exist upstream"
             elif [[ "$upstream" != "$sha" ]]; then
@@ -106,6 +256,7 @@ jobs:
             fi
           else
             echo "version=main-${sha::7}" >> "$GITHUB_OUTPUT"
+            echo "tag=sha-${sha::7}" >> "$GITHUB_OUTPUT"
           fi
 
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
@@ -122,15 +273,12 @@ jobs:
       - uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         id: meta
         with:
-          images: ghcr.io/ebarooni/opengym-${{ matrix.image }}
-          # X.Y.Z for a release tag, and always sha-<commit>, so every image
-          # leads back to its source.
+          images: ${{ env.REGISTRY }}/opengym-${{ matrix.image }}
           tags: |
-            type=semver,pattern={{version}},value=${{ inputs.ref }},enable=${{ startsWith(inputs.ref, 'v') }}
+            type=raw,value=${{ steps.src.outputs.tag }}
             type=raw,value=sha-${{ steps.src.outputs.short }}
           # These replace the upstream LABELs: the source is this fork, at
-          # this commit. The source label also links the package to this
-          # repository on GitHub.
+          # this commit.
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.revision=${{ steps.src.outputs.sha }}
@@ -159,25 +307,25 @@ jobs:
 
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-name: ghcr.io/ebarooni/opengym-${{ matrix.image }}
+          subject-name: ${{ env.REGISTRY }}/opengym-${{ matrix.image }}
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
 
       - name: Summary
         env:
-          IMAGE: ghcr.io/ebarooni/opengym-${{ matrix.image }}
-          VERSION: ${{ steps.src.outputs.version }}
+          IMAGE: ${{ env.REGISTRY }}/opengym-${{ matrix.image }}
+          TAG: ${{ steps.src.outputs.tag }}
           DIGEST: ${{ steps.build.outputs.digest }}
           SHA: ${{ steps.src.outputs.sha }}
           REPO: ${{ github.repository }}
         run: |
           {
-            echo "### opengym-${{ matrix.image }}"
+            echo "### opengym-${{ matrix.image }} (built)"
             echo
             echo "Built from \`$SHA\`. Line for deploy/opengym/compose.yaml in webfolio:"
             echo
             echo '```yaml'
-            echo "image: $IMAGE:$VERSION@$DIGEST"
+            echo "image: $IMAGE:$TAG@$DIGEST"
             echo '```'
             echo
             echo "Check it: \`gh attestation verify oci://$IMAGE@$DIGEST --repo $REPO\`"
