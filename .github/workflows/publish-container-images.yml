@@ -1,4 +1,4 @@
-# Publishes openGym's api and web images under ghcr.io/ebarooni/ for the
+# Publishes openGym's api, web and mcp images under ghcr.io/ebarooni/ for the
 # server at gym.barooni.dev, which runs only these images, pinned by digest.
 # The file is new and exists only in this fork, so syncing the fork with
 # upstream never conflicts with it.
@@ -11,7 +11,7 @@
 #                    was built from the commit of that release tag, and,
 #                    when you give one, that the digest is the one you
 #                    expect. Fast, and nothing is rebuilt.
-#   build            Builds both images from this fork's source, at the
+#   build            Builds the images from this fork's source, at the
 #                    commit of a release tag or at a commit you name,
 #                    with a signed build attestation from this repository.
 #                    For when you want an image tied to source you have
@@ -19,7 +19,8 @@
 #                    and Node patches between releases.
 #
 # Tags: copy pushes X.Y.Z (the upstream digest). build pushes X.Y.Z-fork and
-# sha-<commit>, so the two never overwrite each other.
+# sha-<commit>, so the two never overwrite each other. Both also move
+# `latest`, so `latest` is always the image of the last run, whichever mode.
 #
 # How to use it (details in the webfolio repo, docs/setup-gym.md):
 #   Actions > "Publish container images to GHCR" > Run workflow, then copy the pinned image
@@ -51,6 +52,10 @@ on:
         type: string
       web_digest:
         description: "copy: expected upstream digest of opengym-web (sha256:...), optional"
+        required: false
+        type: string
+      mcp_digest:
+        description: "copy: expected upstream digest of opengym-mcp (sha256:...), optional"
         required: false
         type: string
       platforms:
@@ -86,17 +91,22 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        image: [api, web]
+        image: [api, web, mcp]
     steps:
       - name: Check the inputs
         env:
           REF: ${{ inputs.ref }}
           API_DIGEST: ${{ inputs.api_digest }}
           WEB_DIGEST: ${{ inputs.web_digest }}
+          MCP_DIGEST: ${{ inputs.mcp_digest }}
           IMAGE_NAME: ${{ matrix.image }}
         run: |
-          # An empty api digest must not fall back to the web one, so pick in shell.
-          if [[ "$IMAGE_NAME" == api ]]; then EXPECTED="$API_DIGEST"; else EXPECTED="$WEB_DIGEST"; fi
+          # Pick the expected digest of this image in shell, so an empty one never falls back to another.
+          case "$IMAGE_NAME" in
+            api) EXPECTED="$API_DIGEST" ;;
+            web) EXPECTED="$WEB_DIGEST" ;;
+            mcp) EXPECTED="$MCP_DIGEST" ;;
+          esac
           if [[ -n "$REF" && ! "$REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::copy needs a release tag like v1.4.5 (or nothing for the latest), got '$REF'"
             exit 1
@@ -137,9 +147,14 @@ jobs:
           REF: ${{ steps.release.outputs.ref }}
           API_DIGEST: ${{ inputs.api_digest }}
           WEB_DIGEST: ${{ inputs.web_digest }}
+          MCP_DIGEST: ${{ inputs.mcp_digest }}
           IMAGE_NAME: ${{ matrix.image }}
         run: |
-          if [[ "$IMAGE_NAME" == api ]]; then EXPECTED="$API_DIGEST"; else EXPECTED="$WEB_DIGEST"; fi
+          case "$IMAGE_NAME" in
+            api) EXPECTED="$API_DIGEST" ;;
+            web) EXPECTED="$WEB_DIGEST" ;;
+            mcp) EXPECTED="$MCP_DIGEST" ;;
+          esac
           # The digest is the sha256 of the manifest bytes, read once, so
           # the tag cannot move between this check and the copy below.
           digest="sha256:$(docker buildx imagetools inspect --raw "$IMAGE" | sha256sum | cut -d' ' -f1)"
@@ -176,7 +191,7 @@ jobs:
         run: |
           # One source and no changes: the index and every platform image
           # and attestation are copied unchanged, so the digest stays the same.
-          docker buildx imagetools create --tag "$DST:$VERSION" "$SRC"
+          docker buildx imagetools create --tag "$DST:$VERSION" --tag "$DST:latest" "$SRC"
           copied="sha256:$(docker buildx imagetools inspect --raw "$DST:$VERSION" | sha256sum | cut -d' ' -f1)"
           if [[ "$copied" != "$DIGEST" ]]; then
             echo "::error::the copy is $copied, the source $DIGEST"
@@ -199,6 +214,8 @@ jobs:
             echo '```yaml'
             echo "image: $IMAGE:$VERSION@$DIGEST"
             echo '```'
+            echo
+            echo "\`$IMAGE:latest\` now points to this image too."
           } >> "$GITHUB_STEP_SUMMARY"
 
   build:
@@ -221,6 +238,10 @@ jobs:
           - image: web
             context: .
             file: ./web/Dockerfile
+          # The MCP-over-HTTPS container (docs/MCP_REMOTE.md).
+          - image: mcp
+            context: .
+            file: ./mcp/Dockerfile
     steps:
       - name: Resolve the ref
         id: ref
@@ -291,6 +312,7 @@ jobs:
           tags: |
             type=raw,value=${{ steps.src.outputs.tag }}
             type=raw,value=sha-${{ steps.src.outputs.short }}
+            type=raw,value=latest
           # These replace the upstream LABELs: the source is this fork, at
           # this commit.
           labels: |
