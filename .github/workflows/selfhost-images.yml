@@ -1,0 +1,184 @@
+# Builds openGym's api and web images from this fork and publishes them under
+# ghcr.io/ebarooni/. The server at gym.barooni.dev runs only these images,
+# pinned by digest. The file is new and exists only in this fork, so syncing
+# the fork with upstream never conflicts with it.
+#
+# Why build instead of copying the upstream image: the upstream images are
+# not signed and carry no GitHub attestation, so a copy could only repeat
+# "whatever ghcr.io/duartesantos8 served that day". A build from a commit of
+# this fork ties each image to source that can be read, and the attestation
+# below proves that this workflow built it from that commit.
+#
+# How to use it (details in the webfolio repo, docs/setup-gym.md):
+#   1. Read the upstream release notes and diff, then sync the fork.
+#   2. Actions > "Self-host images" > Run workflow, with the release tag
+#      (for example v1.4.5) or a full commit SHA of this fork.
+#   3. Copy the pinned image lines from the run summary into
+#      deploy/opengym/compose.yaml in webfolio.
+#
+# Manual only, on purpose: an update reaches the server only after a person
+# has looked at it. There is no schedule and no push trigger.
+name: Self-host images
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Release tag (v1.4.5) or full commit SHA to build
+        required: true
+        type: string
+      platforms:
+        description: Platforms to build (the server's CPU)
+        required: true
+        default: linux/amd64
+        type: choice
+        options:
+          - linux/amd64
+          - linux/arm64
+          - linux/amd64,linux/arm64
+
+# Nothing by default. The job asks for exactly what it uses.
+permissions: {}
+
+concurrency:
+  group: selfhost-images
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # Never runs in a copy of this fork.
+    if: github.repository_owner == 'ebarooni'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read # check out this repository
+      packages: write # push to ghcr.io/ebarooni
+      id-token: write # sign the build attestation
+      attestations: write # store the attestation
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - image: api
+            context: ./api
+            file: ./api/Dockerfile
+          - image: web
+            context: .
+            file: ./web/Dockerfile
+    steps:
+      - name: Check the ref
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          # A release tag or a full 40-character SHA. A branch name would build
+          # whatever the branch points to at that moment.
+          if [[ ! "$REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && ! "$REF" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::ref must be a tag like v1.4.5 or a full commit SHA, got '$REF'"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Source metadata
+        id: src
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          sha="$(git rev-parse HEAD)"
+          {
+            echo "sha=$sha"
+            echo "short=${sha::7}"
+            echo "created=$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+          } >> "$GITHUB_OUTPUT"
+          if [[ "$REF" == v* ]]; then
+            echo "version=${REF#v}" >> "$GITHUB_OUTPUT"
+            # Upstream has moved a tag before (v1.4.4). Warn when the tag here
+            # and the tag upstream point to different commits.
+            upstream="$(git ls-remote https://github.com/DuarteSantos8/openGym "refs/tags/$REF^{}" | cut -f1)"
+            [[ -n "$upstream" ]] || upstream="$(git ls-remote https://github.com/DuarteSantos8/openGym "refs/tags/$REF" | cut -f1)"
+            if [[ -z "$upstream" ]]; then
+              echo "::warning::$REF does not exist upstream"
+            elif [[ "$upstream" != "$sha" ]]; then
+              echo "::warning::$REF is $sha in this fork but $upstream upstream"
+            fi
+          else
+            echo "version=main-${sha::7}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        if: contains(inputs.platforms, 'arm64')
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        id: meta
+        with:
+          images: ghcr.io/ebarooni/opengym-${{ matrix.image }}
+          # X.Y.Z for a release tag, and always sha-<commit>, so every image
+          # leads back to its source.
+          tags: |
+            type=semver,pattern={{version}},value=${{ inputs.ref }},enable=${{ startsWith(inputs.ref, 'v') }}
+            type=raw,value=sha-${{ steps.src.outputs.short }}
+          # These replace the upstream LABELs: the source is this fork, at
+          # this commit. The source label also links the package to this
+          # repository on GitHub.
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ steps.src.outputs.sha }}
+            org.opencontainers.image.version=${{ steps.src.outputs.version }}
+            org.opencontainers.image.licenses=AGPL-3.0-or-later
+
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: build
+        with:
+          # Fresh base images, so Alpine and Node fixes are in every build.
+          pull: true
+          # No build cache: each image comes from the checked-out source only.
+          no-cache: true
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          platforms: ${{ inputs.platforms }}
+          build-args: |
+            VERSION=${{ steps.src.outputs.version }}
+            VCS_REF=${{ steps.src.outputs.sha }}
+            BUILD_DATE=${{ steps.src.outputs.created }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: mode=max
+          sbom: true
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/ebarooni/opengym-${{ matrix.image }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      - name: Summary
+        env:
+          IMAGE: ghcr.io/ebarooni/opengym-${{ matrix.image }}
+          VERSION: ${{ steps.src.outputs.version }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          SHA: ${{ steps.src.outputs.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          {
+            echo "### opengym-${{ matrix.image }}"
+            echo
+            echo "Built from \`$SHA\`. Line for deploy/opengym/compose.yaml in webfolio:"
+            echo
+            echo '```yaml'
+            echo "image: $IMAGE:$VERSION@$DIGEST"
+            echo '```'
+            echo
+            echo "Check it: \`gh attestation verify oci://$IMAGE@$DIGEST --repo $REPO\`"
+          } >> "$GITHUB_STEP_SUMMARY"
