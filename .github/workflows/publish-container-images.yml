@@ -21,12 +21,12 @@
 # sha-<commit>, so the two never overwrite each other.
 #
 # How to use it (details in the webfolio repo, docs/setup-gym.md):
-#   Actions > "Self-host images" > Run workflow, then copy the pinned image
+#   Actions > "Publish container images to GHCR" > Run workflow, then copy the pinned image
 #   lines from the run summary into deploy/opengym/compose.yaml in webfolio.
 #
 # Manual only, on purpose: an update reaches the server only after a person
 # has chosen it. There is no schedule and no push trigger.
-name: Self-host images
+name: Publish container images to GHCR
 
 on:
   workflow_dispatch:
@@ -65,7 +65,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: selfhost-images
+  group: publish-container-images
   cancel-in-progress: false
 
 env:
