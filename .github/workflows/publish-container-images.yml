@@ -11,7 +11,8 @@
 #                    was built from the commit of that release tag, and,
 #                    when you give one, that the digest is the one you
 #                    expect. Fast, and nothing is rebuilt.
-#   build            Builds both images from a tag or commit of this fork,
+#   build            Builds both images from this fork's source, at the
+#                    commit of a release tag or at a commit you name,
 #                    with a signed build attestation from this repository.
 #                    For when you want an image tied to source you have
 #                    read, a fix upstream has not released, or fresh Alpine
@@ -30,19 +31,20 @@ name: Publish container images to GHCR
 
 on:
   workflow_dispatch:
+    # A normal run needs no input: it copies the latest upstream release.
     inputs:
-      ref:
-        description: Release tag (v1.4.5). For build, a full commit SHA of this fork also works.
-        required: true
-        type: string
       mode:
-        description: copy = upstream image as it is, build = from this fork's source
+        description: copy = upstream's image as it is, build = build from this fork's source
         required: true
         default: copy
         type: choice
         options:
           - copy
           - build
+      ref:
+        description: Release tag such as v1.4.5. Empty = the latest upstream release. build also takes a full commit SHA.
+        required: false
+        type: string
       api_digest:
         description: "copy: expected upstream digest of opengym-api (sha256:...), optional"
         required: false
@@ -95,8 +97,8 @@ jobs:
         run: |
           # An empty api digest must not fall back to the web one, so pick in shell.
           if [[ "$IMAGE_NAME" == api ]]; then EXPECTED="$API_DIGEST"; else EXPECTED="$WEB_DIGEST"; fi
-          if [[ ! "$REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::copy needs a release tag like v1.4.5, got '$REF'"
+          if [[ -n "$REF" && ! "$REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::copy needs a release tag like v1.4.5 (or nothing for the latest), got '$REF'"
             exit 1
           fi
           if [[ -n "$EXPECTED" && ! "$EXPECTED" =~ ^sha256:[0-9a-f]{64}$ ]]; then
@@ -110,6 +112,11 @@ jobs:
           REF: ${{ inputs.ref }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          if [[ -z "$REF" ]]; then
+            REF="$(gh api "repos/$UPSTREAM_REPO/releases/latest" --jq .tag_name)"
+            echo "Latest upstream release: $REF"
+          fi
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
           # Upstream publishes X.Y.Z images only from a published release.
           # A tag without a release, or a draft, has no image to trust.
           gh api "repos/$UPSTREAM_REPO/releases/tags/$REF" --jq '.draft == false' | grep -qx true \
@@ -127,7 +134,7 @@ jobs:
         env:
           IMAGE: ${{ env.UPSTREAM_REGISTRY }}/opengym-${{ matrix.image }}:${{ steps.release.outputs.version }}
           COMMIT: ${{ steps.release.outputs.commit }}
-          REF: ${{ inputs.ref }}
+          REF: ${{ steps.release.outputs.ref }}
           API_DIGEST: ${{ inputs.api_digest }}
           WEB_DIGEST: ${{ inputs.web_digest }}
           IMAGE_NAME: ${{ matrix.image }}
@@ -215,49 +222,56 @@ jobs:
             context: .
             file: ./web/Dockerfile
     steps:
-      - name: Check the ref
+      - name: Resolve the ref
+        id: ref
         env:
           REF: ${{ inputs.ref }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          if [[ -z "$REF" ]]; then
+            REF="$(gh api "repos/$UPSTREAM_REPO/releases/latest" --jq .tag_name)"
+            echo "Latest upstream release: $REF"
+          fi
           # A release tag or a full 40-character SHA. A branch name would build
           # whatever the branch points to at that moment.
-          if [[ ! "$REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && ! "$REF" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::ref must be a tag like v1.4.5 or a full commit SHA, got '$REF'"
+          if [[ "$REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            # The fork has no tags of its own ("Sync fork" copies only main),
+            # so take the commit of upstream's tag and check that commit out
+            # of this fork. No tag push needed.
+            commit="$(git ls-remote "https://github.com/$UPSTREAM_REPO" "refs/tags/$REF^{}" | cut -f1)"
+            [[ -n "$commit" ]] || commit="$(git ls-remote "https://github.com/$UPSTREAM_REPO" "refs/tags/$REF" | cut -f1)"
+            [[ -n "$commit" ]] || { echo "::error::tag $REF not found upstream"; exit 1; }
+            echo "version=${REF#v}" >> "$GITHUB_OUTPUT"
+            echo "tag=${REF#v}-fork" >> "$GITHUB_OUTPUT"
+          elif [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then
+            commit="$REF"
+            echo "version=main-${REF::7}" >> "$GITHUB_OUTPUT"
+            echo "tag=sha-${REF::7}" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::ref must be a tag like v1.4.5, a full commit SHA or empty, got '$REF'"
             exit 1
           fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ steps.ref.outputs.commit }}
           persist-credentials: false
 
       - name: Source metadata
         id: src
         env:
-          REF: ${{ inputs.ref }}
+          VERSION: ${{ steps.ref.outputs.version }}
+          TAG: ${{ steps.ref.outputs.tag }}
         run: |
           sha="$(git rev-parse HEAD)"
           {
             echo "sha=$sha"
             echo "short=${sha::7}"
             echo "created=$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+            echo "version=$VERSION"
+            echo "tag=$TAG"
           } >> "$GITHUB_OUTPUT"
-          if [[ "$REF" == v* ]]; then
-            echo "version=${REF#v}" >> "$GITHUB_OUTPUT"
-            echo "tag=${REF#v}-fork" >> "$GITHUB_OUTPUT"
-            # Upstream has moved a tag before (v1.4.4). Warn when the tag here
-            # and the tag upstream point to different commits.
-            upstream="$(git ls-remote "https://github.com/$UPSTREAM_REPO" "refs/tags/$REF^{}" | cut -f1)"
-            [[ -n "$upstream" ]] || upstream="$(git ls-remote "https://github.com/$UPSTREAM_REPO" "refs/tags/$REF" | cut -f1)"
-            if [[ -z "$upstream" ]]; then
-              echo "::warning::$REF does not exist upstream"
-            elif [[ "$upstream" != "$sha" ]]; then
-              echo "::warning::$REF is $sha in this fork but $upstream upstream"
-            fi
-          else
-            echo "version=main-${sha::7}" >> "$GITHUB_OUTPUT"
-            echo "tag=sha-${sha::7}" >> "$GITHUB_OUTPUT"
-          fi
 
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
         if: contains(inputs.platforms, 'arm64')
