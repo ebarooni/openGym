@@ -19,7 +19,8 @@
 #                    and Node patches between releases.
 #
 # Tags: copy pushes X.Y.Z (the upstream digest). build pushes X.Y.Z-fork and
-# sha-<commit>, so the two never overwrite each other.
+# sha-<commit>, so the two never overwrite each other. Both also move
+# `latest`, so `latest` is always the image of the last run, whichever mode.
 #
 # How to use it (details in the webfolio repo, docs/setup-gym.md):
 #   Actions > "Publish container images to GHCR" > Run workflow, then copy the pinned image
@@ -190,7 +191,7 @@ jobs:
         run: |
           # One source and no changes: the index and every platform image
           # and attestation are copied unchanged, so the digest stays the same.
-          docker buildx imagetools create --tag "$DST:$VERSION" "$SRC"
+          docker buildx imagetools create --tag "$DST:$VERSION" --tag "$DST:latest" "$SRC"
           copied="sha256:$(docker buildx imagetools inspect --raw "$DST:$VERSION" | sha256sum | cut -d' ' -f1)"
           if [[ "$copied" != "$DIGEST" ]]; then
             echo "::error::the copy is $copied, the source $DIGEST"
@@ -213,6 +214,8 @@ jobs:
             echo '```yaml'
             echo "image: $IMAGE:$VERSION@$DIGEST"
             echo '```'
+            echo
+            echo "\`$IMAGE:latest\` now points to this image too."
           } >> "$GITHUB_STEP_SUMMARY"
 
   build:
@@ -309,6 +312,7 @@ jobs:
           tags: |
             type=raw,value=${{ steps.src.outputs.tag }}
             type=raw,value=sha-${{ steps.src.outputs.short }}
+            type=raw,value=latest
           # These replace the upstream LABELs: the source is this fork, at
           # this commit.
           labels: |
