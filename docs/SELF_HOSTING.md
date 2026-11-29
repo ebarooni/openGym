@@ -1273,6 +1273,11 @@ in instead, which counts only while `PASSWORD_LOGIN=1`. Removing a passkey stops
 but it does not end a session it already opened — sessions are not tied to one passkey. If the
 device is lost, remove its passkey *and* use **Sign out everywhere**.
 
+**Safari on a Mac offers only a QR code and a security key when I add a passkey.** The profile's
+passkey is probably in a password manager. "Add a passkey" lists the profile's passkeys so that
+one store does not get a second one, and Safari then hides iCloud Keychain. In this fork,
+`PASSKEY_EXCLUDE=off` sends an empty list instead. The server still refuses a passkey it knows.
+
 **Where does my passkey live?** Where you created it, and wherever that store syncs: Google
 Password Manager to Chrome on your other devices signed in to the same Google account, iCloud
 Keychain to your Apple devices, a password manager to every device it runs on. A passkey kept

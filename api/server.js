@@ -100,6 +100,11 @@ const ALLOW_GUEST = !/^(0|false|no|off)$/i.test(process.env.ALLOW_GUEST || '');
 // every account that opts in, so an instance has to ask for it. While it is off every password
 // route answers 404 and the app shows none of it; hashes already stored stay where they are.
 const PASSWORD_LOGIN = /^(1|true|yes|on)$/i.test(process.env.PASSWORD_LOGIN || '');
+// Fork option. Safari on macOS hides iCloud Keychain (Touch ID) when the exclude list holds a
+// passkey from a password manager, and offers only a QR code and a security key. Off sends an
+// empty list, so any store can take the new passkey. The server still refuses a credential id
+// it knows (credential-exists), so the only cost is a possible second passkey in one store.
+const PASSKEY_EXCLUDE = !/^(0|false|no|off)$/i.test(process.env.PASSKEY_EXCLUDE || '');
 // Trainers, gym leads and studios (docs/TRAINERS.md). Off by default: with it off every
 // /api/sharing, /api/trainer and /api/admin/gyms route answers 404 and the app shows nothing.
 const TRAINERS = /^(1|true|yes|on)$/i.test(process.env.TRAINERS || '');
@@ -1953,7 +1958,9 @@ const moreOptions = user => generateRegistrationOptions({
   userID: Buffer.from(user.id), userName: user.name, userDisplayName: user.name,
   attestationType: 'none',
   authenticatorSelection: { residentKey: 'required', userVerification: 'preferred' },
-  excludeCredentials: db.creds.filter(c => c.userId === user.id).map(c => ({ id: c.id, transports: c.transports || [] }))
+  excludeCredentials: PASSKEY_EXCLUDE
+    ? db.creds.filter(c => c.userId === user.id).map(c => ({ id: c.id, transports: c.transports || [] }))
+    : []
 });
 
 // The second half of either ceremony: the new passkey as a db.creds row, or null once the

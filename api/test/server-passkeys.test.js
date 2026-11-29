@@ -757,3 +757,21 @@ test('deleting the account: a passkey of its own proves it, someone else’s doe
   // Bea's session, with Ana's spent assertion: no proof for anyone.
   assert.equal((await del(proof, 'u2')).status, 403);
 });
+
+// Fork option: with PASSKEY_EXCLUDE=off the add ceremony sends no exclude list (Safari on macOS
+// hides iCloud Keychain otherwise when the profile's passkey lives in a password manager), and a
+// credential id the server already knows is still refused.
+test('PASSKEY_EXCLUDE=off sends an empty exclude list and still refuses a known passkey', async t => {
+  const key = softPasskey(), fresh = softPasskey();
+  const h = await startServer(t, { env: { PASSKEY_EXCLUDE: 'off' }, users: [user('u1', 'Ana')], creds: [key.row('u1')] });
+  const ip = '198.51.100.90', cookie = mintSession('u1');
+  const opt = await h.req('POST', '/api/account/passkeys/options', { body: await h.stepUp(key, ip), cookie, ip });
+  assert.equal(opt.status, 200);
+  assert.deepEqual(opt.body.options.excludeCredentials, []);
+  const again = await h.req('POST', '/api/account/passkeys/verify', { body: { cid: opt.body.cid, credential: key.attestation(opt.body.options.challenge) }, cookie, ip });
+  assert.notEqual(again.status, 200);
+  assert.equal(h.db().creds.filter(c => c.id === key.id).length, 1);
+  const opt2 = await h.req('POST', '/api/account/passkeys/options', { body: await h.stepUp(key, ip), cookie, ip });
+  const ver = await h.req('POST', '/api/account/passkeys/verify', { body: { cid: opt2.body.cid, credential: fresh.attestation(opt2.body.options.challenge) }, cookie, ip });
+  assert.equal(ver.status, 200, JSON.stringify(ver.body));
+});
