@@ -1,0 +1,62 @@
+# Keeps upstream's workflows switched off in this fork.
+#
+# The fork exists to publish the self-host images (selfhost-images.yml).
+# Upstream's workflows (tests, Docker publish, iOS, Pages, CLA, audit, ...)
+# need upstream's secrets or publish upstream's things, so here they only
+# fail, or push edge images to this fork's package names.
+#
+# Why disable them through the API instead of deleting or editing them:
+# the upstream files stay byte for byte as they are, so "Sync fork" never
+# has a merge conflict. A disabled workflow stays disabled across syncs.
+#
+# Runs after every push to main, so a workflow that a sync brings in is
+# switched off at once. It may still run once for that one push. Run it by
+# hand to clean up at any time.
+name: Disable upstream workflows
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Nothing by default. The job only lists and disables workflows.
+permissions: {}
+
+concurrency:
+  group: disable-upstream-workflows
+  cancel-in-progress: false
+
+jobs:
+  disable:
+    # Never runs upstream or in a copy of this fork.
+    if: github.repository_owner == 'ebarooni'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write # list and disable workflows
+    steps:
+      - name: Disable every workflow except the fork's own
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          # The fork's own workflows. Everything else in .github/workflows is upstream's.
+          keep=(
+            .github/workflows/selfhost-images.yml
+            .github/workflows/disable-upstream-workflows.yml
+          )
+          echo "### Upstream workflows" >> "$GITHUB_STEP_SUMMARY"
+          gh api --paginate "repos/$REPO/actions/workflows" \
+            --jq '.workflows[] | [.id, .state, .path, .name] | @tsv' |
+          while IFS=$'\t' read -r id state path name; do
+            # GitHub's own dynamic workflows (Pages, Dependabot) are not files here.
+            [[ "$path" == .github/workflows/* ]] || continue
+            if printf '%s\n' "${keep[@]}" | grep -qxF "$path"; then
+              echo "- kept: $name ($path)" >> "$GITHUB_STEP_SUMMARY"
+            elif [[ "$state" == active ]]; then
+              gh api -X PUT "repos/$REPO/actions/workflows/$id/disable"
+              echo "- disabled now: $name ($path)" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "- already off: $name ($path)" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
